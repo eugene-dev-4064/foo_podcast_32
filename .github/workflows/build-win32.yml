@@ -62,12 +62,56 @@ jobs:
               (r"shared-x64\.lib", "shared-Win32.lib"),
           ])
 
-      - uses: microsoft/setup-msbuild@v3
+      - name: Find a compiler that has ATL (install ATL if none does)
+        shell: python
+        run: |
+          import os, subprocess
+          from pathlib import Path
+
+          ROOTS = [os.environ["ProgramFiles"], os.environ["ProgramFiles(x86)"]]
+
+          def find():
+              found = []
+              for base in ROOTS:
+                  for tools in Path(base, "Microsoft Visual Studio").glob("*/*/VC/Tools/MSVC/*"):
+                      vs = tools.parents[3]
+                      msbuild = vs / "MSBuild/Current/Bin/amd64/MSBuild.exe"
+                      minor = int(tools.name.split(".")[1])
+                      toolset = "v143" if 30 <= minor < 50 else "v145" if 50 <= minor < 60 else None
+                      ok = (toolset and msbuild.exists()
+                            and (tools / "bin/Hostx64/x86/cl.exe").exists()
+                            and (tools / "atlmfc/include/atlbase.h").exists()
+                            and (tools / "atlmfc/lib/x86/atls.lib").exists())
+                      print("usable " if ok else "skipped", tools, flush=True)
+                      if ok:
+                          version = tuple(int(x) for x in tools.name.split("."))
+                          found.append((toolset == "v143", version, toolset, tools.name, msbuild))
+              return max(found) if found else None
+
+          best = find()
+          if not best:
+              installer = Path(ROOTS[1], "Microsoft Visual Studio/Installer")
+              vs = subprocess.check_output(
+                  [str(installer / "vswhere.exe"), "-latest", "-products", "*", "-property", "installationPath"],
+                  text=True).strip()
+              print("Installing ATL into", vs, flush=True)
+              code = subprocess.run(
+                  [str(installer / "setup.exe"), "modify", "--installPath", vs,
+                   "--add", "Microsoft.VisualStudio.Component.VC.ATL",
+                   "--quiet", "--norestart", "--nocache"]).returncode
+              print("Installer exit code", code, flush=True)
+              best = find()
+          if not best:
+              raise SystemExit("No Visual C++ toolset with 32-bit ATL found")
+          _, _, toolset, version, msbuild = best
+          print("Using", toolset, version, msbuild)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"FB_TOOLSET={toolset}\nFB_VCTOOLS={version}\nFB_MSBUILD={msbuild}\n")
 
       - name: Build
         shell: pwsh
         run: |
-          msbuild foo_podcast\foo_podcast.sln /m /nologo /v:m /p:Configuration=Release /p:Platform=Win32
+          & $env:FB_MSBUILD foo_podcast\foo_podcast.sln /m /nologo /v:m /p:Configuration=Release /p:Platform=Win32 "/p:PlatformToolset=$env:FB_TOOLSET" "/p:VCToolsVersion=$env:FB_VCTOOLS"
           if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
 
       - name: Check it is 32-bit and package it
