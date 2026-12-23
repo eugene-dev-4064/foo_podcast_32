@@ -1,0 +1,93 @@
+# Builds a 32-bit (x86) foo_podcast v1.6 for foobar2000 x86.
+# Put this file in any GitHub repo of yours as .github/workflows/build-win32.yml
+name: Build foo_podcast 32-bit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022   # Visual Studio 2022, toolset v143
+    steps:
+      - name: Get foo_podcast v1.6
+        uses: actions/checkout@v7
+        with:
+          repository: zetmar-collab/foo_podcast
+          ref: 50621cc0d27ba08997c20813a644b2926356bccd
+          path: foo_podcast
+
+      - name: Get foobar2000 SDK 2025-03-07 (unmodified mirror)
+        uses: actions/checkout@v7
+        with:
+          repository: reupen/foobar2000-sdk-unmodified
+          ref: 5fb30e4cf97d03edafc214febfb5e30597015b38
+          path: sdk
+
+      - name: Get WTL 10.0.10320 from NuGet
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest 'https://www.nuget.org/api/v2/package/wtl/10.0.10320' -OutFile wtl.zip
+          Expand-Archive wtl.zip -DestinationPath wtl-pkg
+          $header = Get-ChildItem wtl-pkg -Recurse -Filter atlapp.h | Select-Object -First 1
+          if (-not $header) { throw 'WTL headers not found in the package' }
+          New-Item -ItemType Directory -Force wtl | Out-Null
+          Copy-Item $header.DirectoryName wtl\Include -Recurse
+          # The SDK helper projects need WTL too; cl.exe reads extra options from CL.
+          "CL=/I$env:GITHUB_WORKSPACE\wtl\Include" >> $env:GITHUB_ENV
+
+      - name: Switch the project from x64 to Win32
+        shell: python
+        run: |
+          import re
+          from pathlib import Path
+
+          def edit(path, subs):
+              p = Path(path)
+              text = p.read_bytes().decode("utf-8-sig")
+              for pattern, repl in subs:
+                  text, n = re.subn(pattern, repl, text, flags=re.S)
+                  if n == 0:
+                      raise SystemExit(f"{path}: nothing matched {pattern}")
+                  print(f"{path}: {n} x {pattern}")
+              p.write_bytes(text.encode("utf-8"))
+
+          edit("foo_podcast/foo_podcast.sln", [(r"\|x64", "|Win32")])
+          edit("foo_podcast/foo_podcast.vcxproj", [
+              (r"\|x64", "|Win32"),
+              (r"<Platform>x64</Platform>", "<Platform>Win32</Platform>"),
+              (r"shared-x64\.lib", "shared-Win32.lib"),
+          ])
+
+      - uses: microsoft/setup-msbuild@v3
+
+      - name: Build
+        shell: pwsh
+        run: |
+          msbuild foo_podcast\foo_podcast.sln /m /nologo /v:m /p:Configuration=Release /p:Platform=Win32
+          if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
+
+      - name: Check it is 32-bit and package it
+        shell: python
+        run: |
+          import struct, zipfile
+          from pathlib import Path
+
+          dll = Path("foo_podcast/Release/foo_podcast.dll")
+          data = dll.read_bytes()
+          pe = struct.unpack_from("<I", data, 0x3C)[0]
+          machine = struct.unpack_from("<H", data, pe + 4)[0]
+          if machine != 0x14C:
+              raise SystemExit(f"Not a 32-bit DLL: machine {machine:#x}")
+          with zipfile.ZipFile("foo_podcast-v1.6-x86.fb2k-component", "w", zipfile.ZIP_DEFLATED) as z:
+              z.write(dll, "foo_podcast.dll")
+          print("OK, 32-bit,", len(data), "bytes")
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: foo_podcast-x86
+          path: foo_podcast-v1.6-x86.fb2k-component
+          if-no-files-found: error
